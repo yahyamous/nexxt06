@@ -1,0 +1,162 @@
+-- وإلا يقوم بمسح محلي وإرسال تقرير إلى Webhook (إذا وضعت WEBHOOK محليًا).
+-- ملاحظة: لا ترفع رابط الويب هوك إلى أي مكان عام.
+
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+
+-- إن أردت أن يعتمد الإرسال على العميل بدلاً من الخادم، ضع هنا رابط الويب هوك (محلياً فقط).
+local WEBHOOK = "" -- ضع رابطك هنا إن أردت الإرسال من جهازك (إلا إن كان الخادم سيرسله)
+
+-- اسم الـ RemoteEvent كما في السكربت الخادم الذي أعطيتك سابقاً
+local REMOTE_NAME = "AdminRequestReport"
+
+-- محاولات إرسال HTTP عبر دوال Executors الشائعة
+local function post_json_executor(url, body)
+    if not url or url == "" then return false, "no url" end
+    local headers = { ["Content-Type"] = "application/json" }
+
+    if type(syn) == "table" and type(syn.request) == "function" then
+        local ok, res = pcall(function() return syn.request({ Url = url, Method = "POST", Headers = headers, Body = body }) end)
+        if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.StatusCode == 201) then return true, res end
+    end
+
+    if type(request) == "function" then
+        local ok, res = pcall(function() return request({ Url = url, Method = "POST", Headers = headers, Body = body }) end)
+        if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.StatusCode == 201) then return true, res end
+    end
+
+    if type(http) == "table" and type(http.request) == "function" then
+        local ok, res = pcall(function() return http.request({ Url = url, Method = "POST", Headers = headers, Body = body }) end)
+        if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.StatusCode == 201) then return true, res end
+    end
+
+    if type(http_request) == "function" then
+        local ok, res = pcall(function() return http_request({ Url = url, Method = "POST", Headers = headers, Body = body }) end)
+        if ok and res and (res.StatusCode == 200 or res.StatusCode == 204 or res.StatusCode == 201) then return true, res end
+    end
+
+    -- HttpService:PostAsync قد لا يعمل في معظم executors، لكن نجرّب كخيار أخير
+    if HttpService and HttpService.HttpEnabled then
+        local ok, res = pcall(function() return HttpService:PostAsync(url, body, Enum.HttpContentType.ApplicationJson) end)
+        if ok and res then return true, res end
+    end
+
+    return false, "no http method available"
+end
+
+-- دالة مسح محلي بسيطة لقراءة workspace.Animals إن كانت مرئية
+local function local_scan()
+    local folder = workspace:FindFirstChild("Animals") or workspace:FindFirstChild("Brainrots")
+    if not folder then
+        return nil, "لم أجد مجلد 'Animals' أو 'Brainrots' في workspace (قد يكون Server-only وغير مرئي للعميل)."
+    end
+
+    local items = {}
+    for _, v in ipairs(folder:GetChildren()) do
+        if v:IsA("Model") then
+            local name = tostring(v.Name or "غير مسمّى")
+            local price = 0
+            local mutation = "None"
+            local rarity = "Unknown"
+
+            local p = v:FindFirstChild("Price")
+            if p then pcall(function() price = tonumber(p.Value) or p.Value or 0 end) end
+            local mut = v:FindFirstChild("Mutation")
+            if mut then pcall(function() mutation = tostring(mut.Value or "None") end) end
+            local rar = v:FindFirstChild("Rarity")
+            if rar then pcall(function() rarity = tostring(rar.Value or "Unknown") end) end
+
+            table.insert(items, { name = name, price = price, mutation = mutation, rarity = rarity })
+        end
+    end
+
+    return items
+end
+
+-- بناء Embed بسيط كنص JSON لارسال إلى Discord (صيغة مصغرة)
+local function build_embed_payload(items)
+    table.sort(items, function(a,b) return (a.price or 0) > (b.price or 0) end)
+    local top = {}
+    for i = 1, math.min(10, #items) do
+        local it = items[i]
+        table.insert(top, string.format("%d. %s — 💰 %s — 🧬 %s — ⭐ %s", i, it.name, tostring(it.price), it.mutation, it.rarity))
+    end
+    local serverLink = "https://www.roblox.com/games/" .. tostring(game.PlaceId)
+    local desc = string.format("[انضم إلى الخادم](%s) • مُعرّف الجوب: `%s`", serverLink, tostring(game.JobId))
+    local embed = {
+        title = "🛰 تقرير مسح (Executor Local)",
+        description = desc,
+        color = 65311,
+        fields = {
+            { name = "🐾 عدد العناصر", value = tostring(#items), inline = true },
+            { name = "🏆 أفضل العناصر", value = table.concat(top, "\n"), inline = false }
+        },
+        timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ")
+    }
+    local payload = { embeds = { embed } }
+    return HttpService:JSONEncode(payload)
+end
+
+-- المحاولة الرئيسية: أولاً اطلب من الخادم إن وُجد RemoteEvent، وإلا افعل مسحاً محلياً وحاول الإرسال
+local function main()
+    -- 1) محاولة إرسال طلب إلى الخادم ليقوم هو بالإرسال (الأفضل)
+    local remote = ReplicatedStorage:FindFirstChild(REMOTE_NAME)
+    if remote and remote:IsA("RemoteEvent") then
+        -- نرسل الطلب؛ الخادم سيقبل الطلب فقط إذا كان اللاعب هو CreatorId (كما صُمم السكربت)
+        local player = Players.LocalPlayer
+        if not player then
+            warn("لا يوجد LocalPlayer (ربما تعمل في بيئة لا تدعم واجهة اللاعب).")
+        else
+            -- نستمع لرد الخادم إن وُجد
+            local conn
+            conn = remote.OnClientEvent:Connect(function(data)
+                -- البيانات: { success = true/false, message = "..." }
+                if data and type(data) == "table" then
+                    if data.success then
+                        print("[Executor] الخادم أكد إرسال التقرير: " .. tostring(data.message or "تم"))
+                    else
+                        warn("[Executor] الخادم أعاد خطأ: " .. tostring(data.message or "خطأ"))
+                    end
+                end
+                if conn then conn:Disconnect() end
+            end)
+            -- أرسل الطلب
+            pcall(function() remote:FireServer("send") end)
+            print("[Executor] تم إرسال طلب إلى الخادم ليقوم بإرسال التقرير (إن كنت صاحب اللعبة).")
+            return
+        end
+    end
+
+    -- 2) إن لم يوجد RemoteEvent أو LocalPlayer، نقوم بمسح محلي ونحاول الإرسال من العميل (يتطلب وضع WEBHOOK محلياً)
+    local items, err = local_scan()
+    if not items then
+        warn("[Executor] المسح المحلي فشل: " .. tostring(err))
+        return
+    end
+    if #items == 0 then
+        print("[Executor] لم تُعثر أي عناصر أثناء المسح المحلي. ربما العناصر Server-only.")
+        return
+    end
+
+    if not WEBHOOK or WEBHOOK == "" then
+        warn("[Executor] لا يوجد WEBHOOK مُعد في هذا السكربت لإرسال التقرير محلياً. ضع رابط الويب هوك في متغير WEBHOOK أعلى الملف.")
+        -- بدلًا من الإرسال، نطبع ملخّصًا في Console
+        print("[Executor] ملخّص العناصر:")
+        for i, it in ipairs(items) do
+            print(string.format("%d) %s — Price=%s — Mutation=%s — Rarity=%s", i, it.name, tostring(it.price), it.mutation, it.rarity))
+        end
+        return
+    end
+
+    local body = build_embed_payload(items)
+    local ok, res = post_json_executor(WEBHOOK, body)
+    if ok then
+        print("[Executor] تم إرسال التقرير عبر WEBHOOK بنجاح.")
+    else
+        warn("[Executor] فشل إرسال التقرير: " .. tostring(res))
+    end
+end
+
+-- نفّذ
+pcall(main)
